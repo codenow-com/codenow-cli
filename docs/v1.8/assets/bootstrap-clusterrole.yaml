@@ -406,3 +406,9 @@ rules:
       - credentialissuers
     verbs: 
       - "*"
+  - apiGroups: 
+      - "trust.cert-manager.io"
+    resources: 
+      - bundles
+    verbs: 
+      - "*"
