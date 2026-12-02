@@ -236,6 +236,12 @@ internal sealed class PulumiStackProvisioner : IPulumiStackProvisioner
                     ApiGroups = ["config.concierge.pinniped.dev"],
                     Resources = ["credentialissuers"],
                     Verbs = ["*"]
+                },
+                new V1PolicyRule
+                {
+                    ApiGroups = ["trust.cert-manager.io"],
+                    Resources = ["bundles"],
+                    Verbs = ["*"]
                 }
             ]
         };
