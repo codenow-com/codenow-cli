@@ -153,7 +153,50 @@ public class BootstrapManifestPrinterTests
 
         var nsRule = clusterRole.Rules.First(r => r.Resources.Contains("namespaces"));
         Assert.Contains("get", nsRule.Verbs);
-        Assert.Contains("create", nsRule.Verbs);
+        Assert.Contains(clusterRole.Rules, r =>
+            r.Resources.Contains("namespaces") && r.ResourceNames is null && r.Verbs.Contains("create"));
+    }
+
+    [Fact]
+    public void BuildDeployerClusterRole_CreateIsNeverScopedByResourceNames()
+    {
+        var (ops, applied) = SimulateApply(
+            new V1Namespace { Metadata = new V1ObjectMeta { Name = "ns" } },
+            new V1ServiceAccount { Metadata = new V1ObjectMeta { Name = "sa" } },
+            new V1Secret { Metadata = new V1ObjectMeta { Name = "secret" } },
+            new V1Service { Metadata = new V1ObjectMeta { Name = "svc" } },
+            new V1PersistentVolumeClaim { Metadata = new V1ObjectMeta { Name = "pvc" } },
+            new V1Deployment { Metadata = new V1ObjectMeta { Name = "deploy" } },
+            new V1ClusterRole { Metadata = new V1ObjectMeta { Name = "role" } });
+        AddCrdOperations(ops, "stacks.pulumi.com");
+        AddStackOperations(ops, DataPlaneConstants.StackName);
+        ops.Add(new RecordedOperation("pulumi.com", "stacks", "deletecollection", DataPlaneConstants.StackName));
+
+        var clusterRole = BootstrapManifestPrinter.BuildDeployerClusterRole("test", ops, applied);
+
+        // Kubernetes ignores resourceNames for create/deletecollection; such a rule would never match.
+        Assert.DoesNotContain(clusterRole.Rules, r =>
+            r.ResourceNames is { Count: > 0 } &&
+            (r.Verbs.Contains("create") || r.Verbs.Contains("deletecollection")));
+
+        foreach (var (apiGroup, resource) in new[]
+                 {
+                     ("", "namespaces"), ("", "serviceaccounts"), ("", "secrets"), ("", "services"),
+                     ("", "persistentvolumeclaims"), ("apps", "deployments"),
+                     ("apiextensions.k8s.io", "customresourcedefinitions"), ("pulumi.com", "stacks"),
+                     ("rbac.authorization.k8s.io", "clusterroles")
+                 })
+        {
+            Assert.Contains(clusterRole.Rules, r =>
+                r.ApiGroups.Contains(apiGroup) && r.Resources.Contains(resource) &&
+                r.ResourceNames is null && r.Verbs.Contains("create"));
+            Assert.Contains(clusterRole.Rules, r =>
+                r.ApiGroups.Contains(apiGroup) && r.Resources.Contains(resource) &&
+                r.ResourceNames is { Count: > 0 } && r.Verbs.Contains("get"));
+        }
+
+        Assert.Contains(clusterRole.Rules, r =>
+            r.ApiGroups.Contains("pulumi.com") && r.ResourceNames is null && r.Verbs.Contains("deletecollection"));
     }
 
     [Fact]
@@ -301,5 +344,79 @@ public class BootstrapManifestPrinterTests
         // Escalation rules from ClusterRoles are present (e.g., tokenreviews from metrics-auth-role)
         Assert.Contains(clusterRole.Rules, r =>
             r.ApiGroups.Contains("authentication.k8s.io") && r.Resources.Contains("tokenreviews"));
+    }
+
+    [Fact]
+    public void BuildDeployerClusterRoleWithNotes_HasOneNotePerRule()
+    {
+        var (ops, applied) = SimulateApply(
+            new V1Namespace { Metadata = new V1ObjectMeta { Name = "ns" } },
+            new V1Secret { Metadata = new V1ObjectMeta { Name = "secret" } },
+            new V1ClusterRole
+            {
+                Metadata = new V1ObjectMeta { Name = "deployer-admin" },
+                Rules = [new V1PolicyRule { ApiGroups = ["networking.k8s.io"], Resources = ["networkpolicies"], Verbs = ["*"] }]
+            });
+
+        var result = BootstrapManifestPrinter.BuildDeployerClusterRoleWithNotes("test", ops, applied);
+
+        Assert.Equal(result.Role.Rules.Count, result.RuleNotes.Count);
+        Assert.All(result.RuleNotes, n => Assert.False(string.IsNullOrWhiteSpace(n)));
+
+        var escalationIndex = result.Role.Rules.ToList().FindIndex(r => r.ApiGroups.Contains("networking.k8s.io"));
+        Assert.Contains("\"deployer-admin\"", result.RuleNotes[escalationIndex]);
+    }
+
+    [Fact]
+    public void BuildDeployerClusterRoleWithNotes_NotesNameTheRecordedStep()
+    {
+        var ops = new List<RecordedOperation>
+        {
+            new("", "namespaces", "get", "ns", "Namespaces step"),
+            new("", "namespaces", "create", "ns", "Namespaces step")
+        };
+
+        var result = BootstrapManifestPrinter.BuildDeployerClusterRoleWithNotes("test", ops, []);
+
+        var scoped = result.Role.Rules.ToList().FindIndex(r => r.Resources.Contains("namespaces") && r.ResourceNames is { Count: > 0 });
+        var create = result.Role.Rules.ToList().FindIndex(r => r.Resources.Contains("namespaces") && r.ResourceNames is null);
+        Assert.Contains("Namespaces step", result.RuleNotes[scoped]);
+        Assert.Contains("Namespaces step", result.RuleNotes[create]);
+        Assert.Contains("cannot restrict create", result.RuleNotes[create]);
+    }
+
+    [Fact]
+    public void BootstrapStep_IsRecordedWithOperations()
+    {
+        var client = new RecordingKubernetesClient();
+
+        BootstrapStep.Run("outer", () =>
+        {
+            client.Record("", "configmaps", "get", "a");
+            return 0;
+        });
+        client.Record("", "configmaps", "get", "b");
+
+        Assert.Equal("outer", client.Operations[0].Step);
+        Assert.Null(client.Operations[1].Step);
+    }
+
+    [Fact]
+    public void ToYaml_WritesHeaderAndCommentAboveEachRule()
+    {
+        var (ops, applied) = SimulateApply(
+            new V1Namespace { Metadata = new V1ObjectMeta { Name = "ns" } },
+            new V1ServiceAccount { Metadata = new V1ObjectMeta { Name = "sa" } });
+        var result = BootstrapManifestPrinter.BuildDeployerClusterRoleWithNotes("test", ops, applied);
+
+        var yaml = BootstrapManifestPrinter.ToYaml(result);
+        var lines = yaml.Split('\n');
+
+        Assert.StartsWith("# ", yaml);
+        Assert.DoesNotContain('\u001b', yaml);
+        Assert.Contains(lines, l => l.StartsWith("kind: ClusterRole"));
+        var ruleLines = lines.Select((l, i) => (l, i)).Where(x => x.l.StartsWith("  - ")).ToList();
+        Assert.Equal(result.Role.Rules.Count, ruleLines.Count);
+        Assert.All(ruleLines, x => Assert.StartsWith("  # ", lines[x.i - 1]));
     }
 }

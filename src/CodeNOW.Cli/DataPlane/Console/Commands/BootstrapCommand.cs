@@ -450,10 +450,10 @@ public class BootstrapCommand(
 
         recordingBootstrap.BootstrapAsync(opConfig).GetAwaiter().GetResult();
 
-        var deployerClusterRole = BootstrapManifestPrinter.BuildDeployerClusterRole(
+        var deployerClusterRole = BootstrapManifestPrinter.BuildDeployerClusterRoleWithNotes(
             serviceAccountName, recordingClient.Operations, recordingClient.AppliedObjects);
 
-        var yaml = BootstrapManifestPrinter.ToYaml([deployerClusterRole]);
+        var yaml = BootstrapManifestPrinter.ToYaml(deployerClusterRole);
         System.Console.Write(yaml);
         return 0;
     }

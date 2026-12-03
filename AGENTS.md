@@ -60,6 +60,8 @@ Encrypts plaintext operator configuration file. Used for CI/CD pipelines that ge
 8. **State PVC** — `IPulumiStackProvisioner.CreatePulumiStatePvcAsync()` creates PVC for local state (when S3 disabled).
 9. **Pulumi Stack** — `IPulumiStackProvisioner.ApplyPulumiStackAsync()` creates the `pulumi.com/v1` Stack custom resource.
 
+Every step is started through `BootstrapStep.Run("<step name>", () => ...)`. The step name ends up in the comments of the `--show-permissions-only` output (see below), so a new step must be wrapped too, and a renamed step should get a matching name.
+
 ## Embedded Manifests
 
 Manifests under `assets/vendor/generated/dataplane/` are embedded as resources at build time (see `.csproj` `<EmbeddedResource>` items). They are read at runtime via `ProvisioningCommonTools.GetYamlDocuments()`.
@@ -82,15 +84,31 @@ The `cn dp bootstrap --show-permissions-only` flag outputs a ClusterRole YAML wi
 1. `BootstrapCommand.PrintPermissions()` creates a `RecordingKubernetesClient` and runs the **actual** `BootstrapService.BootstrapAsync()` against it with a minimal `OperatorConfig`.
    - When stdin is redirected (non-interactive / CI), namespace values default to `DataPlaneConstants.DefaultSystemNamespace`, `DefaultCniNamespace`, `DefaultCiPipelinesNamespace`.
    - When running interactively, `NamespacePrompts` prompts the user for namespace values (shared with the bootstrap wizard).
-2. `RecordingKubernetesClient` (`Adapters/Kubernetes/RecordingKubernetesClient.cs`) captures every K8s API call as `RecordedOperation(apiGroup, resource, verb, resourceName)`. It simulates NotFound for secrets/PVCs (so bootstrap takes the create path) and returns a ready deployment (so WaitForReady passes).
-3. `BootstrapManifestPrinter.BuildDeployerClusterRole()` takes the recorded operations + applied objects and:
-   - Groups operations by `(apiGroup, resource)` → collects verbs and resourceNames.
+2. `RecordingKubernetesClient` (`Adapters/Kubernetes/RecordingKubernetesClient.cs`) captures every K8s API call as `RecordedOperation(apiGroup, resource, verb, resourceName, step)`, where `step` is `BootstrapStep.Current` at the time of the call. It simulates NotFound for secrets/PVCs (so bootstrap takes the create path) and returns a ready deployment (so WaitForReady passes).
+3. `BootstrapManifestPrinter.BuildDeployerClusterRoleWithNotes()` takes the recorded operations + applied objects and returns a `DeployerClusterRole(Role, RuleNotes)` — one note per rule, same order. It:
+   - Groups operations by `(apiGroup, resource)` → collects verbs, resourceNames and bootstrap steps.
+   - Splits `create` and `deletecollection` into a separate rule **without** resourceNames. Kubernetes RBAC cannot restrict these verbs by name, so a name-scoped `create` never matches and bootstrap would be denied on a fresh cluster. Never put them under resourceNames.
    - Secrets get special handling: scoped `get/patch/update` + unscoped `create`.
-   - RBAC resources get `escalate/bind/delete` verbs plus `list/watch`.
-   - Collects escalation rules from `V1ClusterRole.Rules` in applied objects.
+   - RBAC resources get unscoped `create/list/watch` plus name-scoped `get/patch/update/delete/escalate/bind`.
+   - Copies the rules of every `V1ClusterRole` in applied objects (escalation prevention: the creator must hold the permissions of a role it creates).
    - Adds static rules for `pods/exec` (workspace pod) and `pods/log`.
-4. `BootstrapManifestPrinter.ToYaml()` serializes to YAML.
-5. In CI (release workflow), the output is written to `docs/latest/assets/bootstrap-clusterrole.yaml` and included in `docs/latest/commands/dp/bootstrap.md` via a MkDocs `pymdownx.snippets` include — no markers or post-processing needed.
+   `BuildDeployerClusterRole()` returns only the role (used by tests).
+4. `BootstrapManifestPrinter.ToYaml(DeployerClusterRole)` writes a header comment, the ClusterRole, and each rule's note as `#` lines above the rule.
+5. In CI (release workflow), the output is written to `docs/latest/assets/bootstrap-clusterrole.yaml` and included in `docs/latest/commands/dp/bootstrap.md` via a MkDocs `pymdownx.snippets` include — no markers or post-processing needed. `Program.cs` skips the startup screen clear when stdout is redirected, so the file contains no terminal escape codes; keep it that way.
+
+### Rule Notes
+
+The generated role is handed to customer cloud/infra teams for review, so every rule must explain why bootstrap needs it.
+
+| Rule kind | Note source |
+|-----------|-------------|
+| Recorded rules | `Used by bootstrap: <steps>.` — step names from `BootstrapStep.Run(...)` in `BootstrapService` |
+| Unscoped `create` / `deletecollection` | Same, plus `UnscopedCreateNote` |
+| Copied ClusterRole rules | `Required because bootstrap creates ClusterRole "<name>"...` — name taken from the applied object |
+| Static rules (`pods`, `pods/exec`) | Hand-written string next to the rule in `BuildDeployerClusterRoleWithNotes()` |
+| File header | `DeployerRoleHeader` constant |
+
+Wording rules: the notes and header are read by people outside CodeNOW. Describe actions generically ("bootstrap", "install or upgrade") and do not name the CLI, its commands or flags. Keep step names short and descriptive of what is installed (e.g. "Pulumi state volume").
 
 ### When to Update
 
@@ -99,16 +117,30 @@ The `cn dp bootstrap --show-permissions-only` flag outputs a ClusterRole YAML wi
 - RBAC/CRD files change under `assets/vendor/generated/dataplane/pulumi-operator/`.
 - `PulumiStackProvisioner` or `NamespaceProvisioner` adds/removes resources.
 
+Notes follow automatically as long as the code doing the API calls runs inside a `BootstrapStep.Run(...)`.
+
 **Manual** — update when:
-- A new K8s API method is added to `IKubernetesClient` — add recording in `RecordingKubernetesClient`.
-- The workspace pod name pattern changes — update the `pods/exec` static rule in `BuildDeployerClusterRole()`.
+- A new K8s API method is added to `IKubernetesClient` — add recording in `RecordingKubernetesClient` (record through `Record(...)` so the step is captured).
+- A bootstrap step is added, removed or renamed in `BootstrapService` — wrap it in `BootstrapStep.Run("<name>", ...)` / update the name. A rule whose note reads just `Used by bootstrap.` means a call ran outside any step.
+- A static rule is added or changed in `BuildDeployerClusterRoleWithNotes()` — give it a note via `AddRule(rule, note)`.
+- What the role is for, or the escalation behaviour, changes — update `DeployerRoleHeader`.
+- The workspace pod name pattern changes — update the `pods/exec` static rule in `BuildDeployerClusterRoleWithNotes()`.
+
+**Verify** after any of the above:
+```bash
+make test
+dotnet run --project src/CodeNOW.Cli -- dp bootstrap --show-permissions-only < /dev/null > /tmp/role.yaml
+```
+Check that `/tmp/role.yaml` starts with `#`, parses as YAML, every rule has a `#` comment above it, and no rule puts `create`/`deletecollection` under `resourceNames`. Tests in `BootstrapManifestPrinterTests` cover these invariants.
 
 ### Key Files
 
 | File | Purpose |
 |------|---------|
 | `Adapters/Kubernetes/RecordingKubernetesClient.cs` | Recording client + factory |
-| `DataPlane/Services/Provisioning/BootstrapManifestPrinter.cs` | `BuildDeployerClusterRole()` and `ToYaml()` |
+| `DataPlane/Services/Provisioning/BootstrapManifestPrinter.cs` | `BuildDeployerClusterRoleWithNotes()`, rule notes, header, `ToYaml()` |
+| `DataPlane/Services/Provisioning/BootstrapStep.cs` | Current bootstrap step name (`AsyncLocal`), used for rule notes |
+| `DataPlane/Services/Provisioning/BootstrapService.cs` | Bootstrap steps, each wrapped in `BootstrapStep.Run(...)` |
 | `DataPlane/Console/Commands/BootstrapCommand.cs` | `PrintPermissions()` — orchestrates the recording run |
 | `DataPlane/Console/Prompts/NamespacePrompts.cs` | Shared namespace prompts (used by wizard and `PrintPermissions()`) |
 | `docs/latest/assets/bootstrap-clusterrole.yaml` | Generated YAML — committed by release workflow, included in docs via snippets |
@@ -222,9 +254,10 @@ Tests are in `tests/CodeNOW.Cli.Tests/`. Key patterns:
 ## Adding a New Kubernetes Resource Type to Bootstrap
 
 1. Add the resource creation logic in the appropriate provisioner.
-2. If it's a new **kind** not already handled by `ApplyAsync`, add a case in `KubernetesExtensions.cs`.
-3. Update `BuildDeployerClusterRole()` in `BootstrapManifestPrinter.cs` with a new static rule for the resource type.
-4. Add/update tests in `BootstrapManifestPrinterTests.cs`.
+2. Make sure it runs inside a `BootstrapStep.Run(...)` in `BootstrapService` (new step or an existing one) so its permissions get a note.
+3. If it's a new **kind** not already handled by `ApplyAsync`, add a case in `KubernetesExtensions.cs` and in `RecordingKubernetesClient.ResolveGroupResource()`.
+4. Only if the permission cannot be recorded, add a static rule with a note in `BuildDeployerClusterRoleWithNotes()`.
+5. Add/update tests in `BootstrapManifestPrinterTests.cs` and run the verification from "When to Update".
 
 ## Adding a New CLI Command
 
