@@ -477,6 +477,18 @@
         },
         "Passphrase": {
           "type": "string"
+        },
+        "StateBackend": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "Local",
+            "S3",
+            null
+          ],
+          "description": "Pulumi state backend. Applies only when S3.Enabled is true (otherwise Local is used). When omitted and S3 is enabled, S3 is used."
         }
       }
     },

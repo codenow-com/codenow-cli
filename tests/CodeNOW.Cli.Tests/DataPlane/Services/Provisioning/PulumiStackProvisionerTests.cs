@@ -14,8 +14,10 @@ namespace CodeNOW.Cli.Tests.DataPlane.Services.Provisioning;
 
 public class PulumiStackProvisionerTests
 {
-    [Fact]
-    public async Task CreatePulumiStatePvcAsync_SkipsWhenS3Enabled()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(PulumiStateBackend.S3)]
+    public async Task CreatePulumiStatePvcAsync_SkipsWhenStateBackendS3(PulumiStateBackend? stateBackend)
     {
         var client = new FakeKubernetesClient();
         var readCalled = false;
@@ -28,12 +30,40 @@ public class PulumiStackProvisionerTests
         var provisioner = BuildProvisioner();
         var config = new OperatorConfig
         {
-            S3 = { Enabled = true }
+            S3 = { Enabled = true },
+            Pulumi = { StateBackend = stateBackend }
         };
 
         await provisioner.CreatePulumiStatePvcAsync(client, config);
 
         Assert.False(readCalled);
+    }
+
+    [Fact]
+    public async Task CreatePulumiStatePvcAsync_CreatesWhenS3EnabledAndStateBackendLocal()
+    {
+        var client = new FakeKubernetesClient();
+        client.CoreV1.ReadNamespacedPersistentVolumeClaimAsyncHandler = (_, _) =>
+            throw CreateNotFound();
+
+        var created = false;
+        client.CoreV1.CreateNamespacedPersistentVolumeClaimAsyncHandler = (_, _) =>
+        {
+            created = true;
+            return Task.CompletedTask;
+        };
+
+        var provisioner = BuildProvisioner();
+        var config = new OperatorConfig
+        {
+            S3 = { Enabled = true },
+            Pulumi = { StateBackend = PulumiStateBackend.Local },
+            Kubernetes = { Namespaces = { System = { Name = "system" } } }
+        };
+
+        await provisioner.CreatePulumiStatePvcAsync(client, config);
+
+        Assert.True(created);
     }
 
     [Fact]
@@ -635,6 +665,45 @@ public class PulumiStackProvisionerTests
         var changed = await provisioner.HasWorkspaceInputsChangedAsync(client, "sa", currentConfig);
 
         Assert.True(changed);
+    }
+
+    [Theory]
+    [InlineData(null, PulumiStateBackend.Local, true)]
+    [InlineData(PulumiStateBackend.Local, PulumiStateBackend.S3, true)]
+    [InlineData(null, PulumiStateBackend.S3, false)]
+    public async Task HasWorkspaceInputsChangedAsync_DetectsStateBackendChange(
+        PulumiStateBackend? previousBackend,
+        PulumiStateBackend? currentBackend,
+        bool expectedChanged)
+    {
+        static OperatorConfig BuildConfig(PulumiStateBackend? backend) => new()
+        {
+            Environment = { Name = "dev" },
+            Kubernetes = { Namespaces = { System = { Name = "system" } } },
+            Scm = { Url = "https://git.example.com/repo" },
+            Pulumi = { StateBackend = backend },
+            S3 =
+            {
+                Enabled = true,
+                AuthenticationMethod = S3AuthenticationMethod.AccessKeySecretKey,
+                Url = "https://s3.example.com",
+                Bucket = "bucket",
+                Region = "us-east-1",
+                AccessKey = "access",
+                SecretKey = "secret"
+            }
+        };
+
+        var client = new FakeKubernetesClient();
+        var workspace = BuildWorkspace(BuildConfig(previousBackend), "sa");
+        client.CustomObjects.ListNamespacedCustomObjectAsyncHandler = (_, _, _, _, _) =>
+            Task.FromResult<object>(BuildWorkspaceList(workspace));
+
+        var provisioner = BuildProvisioner();
+
+        var changed = await provisioner.HasWorkspaceInputsChangedAsync(client, "sa", BuildConfig(currentBackend));
+
+        Assert.Equal(expectedChanged, changed);
     }
 
     [Fact]

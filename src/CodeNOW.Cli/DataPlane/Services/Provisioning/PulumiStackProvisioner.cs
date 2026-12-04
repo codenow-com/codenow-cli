@@ -63,7 +63,7 @@ public interface IPulumiStackProvisioner
     Task DeletePulumiWorkspaceAsync(IKubernetesClient client, OperatorConfig config);
 
     /// <summary>
-    /// Creates or updates the Pulumi state PVC when using local state (S3 disabled).
+    /// Creates or updates the Pulumi state PVC when using the local state backend.
     /// </summary>
     /// <param name="client">Kubernetes client used to apply resources.</param>
     /// <param name="config">Operator configuration settings.</param>
@@ -958,7 +958,7 @@ internal sealed class PulumiStackProvisioner : IPulumiStackProvisioner
         IKubernetesClient client,
         OperatorConfig config)
     {
-        if (config.S3.Enabled)
+        if (config.EffectivePulumiStateBackend == PulumiStateBackend.S3)
             return;
 
         var pvc = manifestBuilder.BuildPulumiStatePvc(config);

@@ -65,32 +65,67 @@ public class PulumiStackManifestBuilderTests
     }
 
     [Fact]
-    public void BuildStack_AddsAwsEnvRefsWhenAccessKeyAuth()
+    public void BuildStack_UsesS3BackendWithAwsEnvRefs_WhenS3EnabledAndStateBackendMissing()
+    {
+        var builder = BuildBuilder();
+        var config = BuildS3Config(stateBackend: null);
+
+        var stack = builder.BuildStack(config, "sa");
+        var spec = stack["spec"]!.AsObject();
+        var envRefs = spec["envRefs"]!.AsObject();
+
+        Assert.Equal("s3://bucket/pulumi/dev?region=us-east-1&endpoint=https://s3.example.com&s3ForcePathStyle=true", spec["backend"]!.GetValue<string>());
+        Assert.NotNull(envRefs["AWS_ACCESS_KEY_ID"]);
+        Assert.NotNull(envRefs["AWS_SECRET_ACCESS_KEY"]);
+        Assert.DoesNotContain(GetVolumes(stack), node => node?["name"]?.GetValue<string>() == "pulumi-state");
+    }
+
+    [Fact]
+    public void BuildStack_UsesS3Backend_WhenStateBackendS3()
+    {
+        var builder = BuildBuilder();
+        var config = BuildS3Config(PulumiStateBackend.S3);
+
+        var stack = builder.BuildStack(config, "sa");
+
+        Assert.StartsWith("s3://bucket/pulumi/dev", stack["spec"]!.AsObject()["backend"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void BuildStack_UsesFileBackendAndPassesS3Config_WhenS3EnabledAndStateBackendLocal()
+    {
+        var builder = BuildBuilder();
+        var config = BuildS3Config(PulumiStateBackend.Local);
+
+        var stack = builder.BuildStack(config, "sa");
+        var spec = stack["spec"]!.AsObject();
+        var envRefs = spec["envRefs"]!.AsObject();
+        var secretsRef = spec["secretsRef"]!.AsObject();
+
+        Assert.Equal($"file:///{PulumiStackManifestBuilder.PulumiStatePath}", spec["backend"]!.GetValue<string>());
+        Assert.Null(envRefs["AWS_ACCESS_KEY_ID"]);
+        Assert.Null(envRefs["AWS_SECRET_ACCESS_KEY"]);
+        Assert.Contains(GetVolumes(stack), node => node?["name"]?.GetValue<string>() == "pulumi-state");
+        AssertConfigSecretRef(secretsRef["cn:s3.enabled"]!.AsObject(), DataPlaneConstants.DataPlaneConfigKeyS3Enabled);
+        AssertConfigSecretRef(secretsRef["cn:s3.storage.region"]!.AsObject(), DataPlaneConstants.DataPlaneConfigKeyS3StorageRegion);
+        AssertConfigSecretRef(secretsRef["cn:s3.storage.access.key"]!.AsObject(), DataPlaneConstants.DataPlaneConfigKeyS3StorageAccessKey);
+        AssertConfigSecretRef(secretsRef["cn:s3.storage.secret.key"]!.AsObject(), DataPlaneConstants.DataPlaneConfigKeyS3StorageSecretKey);
+    }
+
+    [Fact]
+    public void BuildStack_UsesFileBackend_WhenS3DisabledEvenIfStateBackendS3()
     {
         var builder = BuildBuilder();
         var config = new OperatorConfig
         {
             Environment = { Name = "dev" },
             Kubernetes = { Namespaces = { System = { Name = "system" } } },
-            Scm = { Url = "https://git.example.com/repo" },
-            S3 =
-            {
-                Enabled = true,
-                AuthenticationMethod = S3AuthenticationMethod.AccessKeySecretKey,
-                Url = "https://s3.example.com",
-                Bucket = "bucket",
-                Region = "us-east-1",
-                AccessKey = "access",
-                SecretKey = "secret"
-            }
+            Pulumi = { StateBackend = PulumiStateBackend.S3 }
         };
 
         var stack = builder.BuildStack(config, "sa");
-        var envRefs = stack["spec"]!.AsObject()["envRefs"]!.AsObject();
 
-        Assert.NotNull(envRefs["AWS_ACCESS_KEY_ID"]);
-        Assert.NotNull(envRefs["AWS_SECRET_ACCESS_KEY"]);
-        Assert.Equal("s3://bucket/pulumi/dev?region=us-east-1&endpoint=https://s3.example.com&s3ForcePathStyle=true", stack["spec"]!.AsObject()["backend"]!.GetValue<string>());
+        Assert.Equal($"file:///{PulumiStackManifestBuilder.PulumiStatePath}", stack["spec"]!.AsObject()["backend"]!.GetValue<string>());
     }
 
     [Fact]
@@ -369,23 +404,23 @@ public class PulumiStackManifestBuilderTests
     }
 
     [Fact]
-    public void BuildStack_OmitsHistoryPruneInitContainer_WhenS3Enabled()
+    public void BuildStack_AddsHistoryPruneInitContainer_WhenS3EnabledAndStateBackendLocal()
     {
         var builder = BuildBuilder();
-        var config = new OperatorConfig
-        {
-            Kubernetes = { Namespaces = { System = { Name = "system" } } },
-            S3 =
-            {
-                Enabled = true,
-                AuthenticationMethod = S3AuthenticationMethod.AccessKeySecretKey,
-                Url = "https://s3.example.com",
-                Bucket = "bucket",
-                Region = "us-east-1",
-                AccessKey = "access",
-                SecretKey = "secret"
-            }
-        };
+        var config = BuildS3Config(PulumiStateBackend.Local);
+
+        var stack = builder.BuildStack(config, "sa");
+
+        Assert.Contains(
+            GetInitContainers(stack),
+            node => node?["name"]?.GetValue<string>() == "prune-history");
+    }
+
+    [Fact]
+    public void BuildStack_OmitsHistoryPruneInitContainer_WhenStateBackendS3()
+    {
+        var builder = BuildBuilder();
+        var config = BuildS3Config(stateBackend: null);
 
         var stack = builder.BuildStack(config, "sa");
 
@@ -393,6 +428,28 @@ public class PulumiStackManifestBuilderTests
             GetInitContainers(stack),
             node => node?["name"]?.GetValue<string>() == "prune-history");
     }
+
+    private static OperatorConfig BuildS3Config(PulumiStateBackend? stateBackend) => new()
+    {
+        Environment = { Name = "dev" },
+        Kubernetes = { Namespaces = { System = { Name = "system" } } },
+        Scm = { Url = "https://git.example.com/repo" },
+        Pulumi = { StateBackend = stateBackend },
+        S3 =
+        {
+            Enabled = true,
+            AuthenticationMethod = S3AuthenticationMethod.AccessKeySecretKey,
+            Url = "https://s3.example.com",
+            Bucket = "bucket",
+            Region = "us-east-1",
+            AccessKey = "access",
+            SecretKey = "secret"
+        }
+    };
+
+    private static JsonArray GetVolumes(JsonObject stack) =>
+        stack["spec"]!.AsObject()["workspaceTemplate"]!.AsObject()["spec"]!.AsObject()
+            ["podTemplate"]!.AsObject()["spec"]!.AsObject()["volumes"]!.AsArray();
 
     private static JsonArray GetInitContainers(JsonObject stack) =>
         stack["spec"]!.AsObject()["workspaceTemplate"]!.AsObject()["spec"]!.AsObject()
