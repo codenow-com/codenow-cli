@@ -73,67 +73,82 @@ public class BootstrapService : IBootstrapService
 
         var client = kubernetesClientFactory.Create(logger, connectionOptions);
 
-        var namespaceTasks = namespaceProvisioner.StartNamespaceProvisioning(client, config);
+        var namespaceTasks = BootstrapStep.Run("Data Plane namespaces and image pull secrets",
+            () => namespaceProvisioner.StartNamespaceProvisioning(client, config));
         Task? crdTask = null;
         if (config.Pulumi.InstallCrds)
-            crdTask = operatorProvisioner.ApplyCrdManifestsAsync(client);
+            crdTask = BootstrapStep.Run("Pulumi Kubernetes Operator CRDs",
+                () => operatorProvisioner.ApplyCrdManifestsAsync(client));
 
         Task? fluxcdCrdTask = null;
         if (config.FluxCD?.Enabled == true && config.FluxCD.InstallCrds)
-            fluxcdCrdTask = fluxcdProvisioner.ApplyCrdManifestsAsync(client, config);
+            fluxcdCrdTask = BootstrapStep.Run("FluxCD CRDs",
+                () => fluxcdProvisioner.ApplyCrdManifestsAsync(client, config));
 
         await namespaceTasks.SystemNamespace;
         var serviceAccountName = DataPlaneConstants.ServiceAccountName;
-        var workspaceInputsChanged = await stackProvisioner.HasWorkspaceInputsChangedAsync(
-            client,
-            serviceAccountName,
-            config);
+        var workspaceInputsChanged = await BootstrapStep.Run("Pulumi workspace change detection",
+            () => stackProvisioner.HasWorkspaceInputsChangedAsync(
+                client,
+                serviceAccountName,
+                config));
 
-        await operatorProvisioner.CreateDataPlaneConfigSecretAsync(client, config);
+        await BootstrapStep.Run("Data Plane configuration secret",
+            () => operatorProvisioner.CreateDataPlaneConfigSecretAsync(client, config));
 
         if (config.FluxCD?.Enabled == true)
         {
             await (fluxcdCrdTask ?? Task.CompletedTask);
-            await fluxcdProvisioner.ApplySourceControllerAsync(
-                client,
-                config);
-            await fluxcdProvisioner.WaitForSourceControllerReadyAsync(
-                client,
-                config.Kubernetes.Namespaces.System.Name,
-                TimeSpan.FromMinutes(5));
+            await BootstrapStep.Run("FluxCD source-controller", async () =>
+            {
+                await fluxcdProvisioner.ApplySourceControllerAsync(
+                    client,
+                    config);
+                await fluxcdProvisioner.WaitForSourceControllerReadyAsync(
+                    client,
+                    config.Kubernetes.Namespaces.System.Name,
+                    TimeSpan.FromMinutes(5));
+            });
         }
-        var rbacTask = operatorProvisioner.ApplyRbacManifestsAsync(client, config.Kubernetes.Namespaces.System.Name);
+        var rbacTask = BootstrapStep.Run("Pulumi Kubernetes Operator RBAC",
+            () => operatorProvisioner.ApplyRbacManifestsAsync(client, config.Kubernetes.Namespaces.System.Name));
         await Task.WhenAll(
             rbacTask,
             crdTask ?? Task.CompletedTask);
-        var deploymentTask = operatorProvisioner.ApplyOperatorDeploymentAsync(client, config);
+        var deploymentTask = BootstrapStep.Run("Pulumi Kubernetes Operator deployment",
+            () => operatorProvisioner.ApplyOperatorDeploymentAsync(client, config));
 
         await Task.WhenAll(
             namespaceTasks.CniNamespace,
             namespaceTasks.CiPipelinesNamespace,
             deploymentTask);
 
-        await operatorProvisioner.WaitForOperatorReadyAsync(
-            client,
-            config.Kubernetes.Namespaces.System.Name,
-            TimeSpan.FromMinutes(5));
-
-        var stackRbacTask = stackProvisioner.ApplyPulumiStackRbacAsync(
-            client,
-            config.Kubernetes.Namespaces.System.Name,
-            serviceAccountName,
-            config,
-            [
+        await BootstrapStep.Run("Pulumi Kubernetes Operator deployment",
+            () => operatorProvisioner.WaitForOperatorReadyAsync(
+                client,
                 config.Kubernetes.Namespaces.System.Name,
-                config.Kubernetes.Namespaces.Cni.Name,
-                config.Kubernetes.Namespaces.CiPipelines.Name
-            ]);
-        var statePvcTask = stackProvisioner.CreatePulumiStatePvcAsync(client, config);
+                TimeSpan.FromMinutes(5)));
+
+        var stackRbacTask = BootstrapStep.Run("Data Plane deployer service account and RBAC",
+            () => stackProvisioner.ApplyPulumiStackRbacAsync(
+                client,
+                config.Kubernetes.Namespaces.System.Name,
+                serviceAccountName,
+                config,
+                [
+                    config.Kubernetes.Namespaces.System.Name,
+                    config.Kubernetes.Namespaces.Cni.Name,
+                    config.Kubernetes.Namespaces.CiPipelines.Name
+                ]));
+        var statePvcTask = BootstrapStep.Run("Pulumi state volume",
+            () => stackProvisioner.CreatePulumiStatePvcAsync(client, config));
 
         await Task.WhenAll(stackRbacTask, statePvcTask);
-        await stackProvisioner.ApplyPulumiStackAsync(client, serviceAccountName, config);
+        await BootstrapStep.Run("Data Plane Pulumi stack",
+            () => stackProvisioner.ApplyPulumiStackAsync(client, serviceAccountName, config));
         if (workspaceInputsChanged)
-            await stackProvisioner.DeletePulumiWorkspaceAsync(client, config);
+            await BootstrapStep.Run("Pulumi workspace restart after configuration change",
+                () => stackProvisioner.DeletePulumiWorkspaceAsync(client, config));
 
         logger.LogInformation("Bootstrap finished.");
     }

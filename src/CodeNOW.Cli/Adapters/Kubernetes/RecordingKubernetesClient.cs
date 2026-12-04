@@ -4,6 +4,8 @@ using System.Text.Json.Nodes;
 using k8s;
 using k8s.Models;
 
+using CodeNOW.Cli.DataPlane.Services.Provisioning;
+
 namespace CodeNOW.Cli.Adapters.Kubernetes;
 
 /// <summary>
@@ -13,7 +15,8 @@ public sealed record RecordedOperation(
     string ApiGroup,
     string Resource,
     string Verb,
-    string? ResourceName = null);
+    string? ResourceName = null,
+    string? Step = null);
 
 /// <summary>
 /// A non-connecting Kubernetes client that records all operations performed during bootstrap.
@@ -58,7 +61,7 @@ internal sealed class RecordingKubernetesClient : IKubernetesClient
 
     internal void Record(string apiGroup, string resource, string verb, string? resourceName = null)
     {
-        operations.Add(new RecordedOperation(apiGroup, resource, verb, resourceName));
+        operations.Add(new RecordedOperation(apiGroup, resource, verb, resourceName, BootstrapStep.Current));
     }
 
     private static (string ApiGroup, string Resource) ResolveGroupResource(IKubernetesObject<V1ObjectMeta> obj) => obj switch

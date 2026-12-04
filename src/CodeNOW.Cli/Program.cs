@@ -33,7 +33,9 @@ public static class Program
         // KubernetesConnectionFilter enables graceful shutdown; shorten the default 5s timeout.
         ConsoleApp.Timeout = TimeSpan.FromSeconds(1);
         EnsureConsoleAppVersion();
-        AnsiConsole.Clear();
+        // Clearing writes escape codes; skip it when output goes to a file or pipe.
+        if (!System.Console.IsOutputRedirected)
+            AnsiConsole.Clear();
         var hideBanner = args.Contains("--show-permissions-only", StringComparer.Ordinal);
         var bannerPolicy = new BannerVisibilityPolicy(
         [
