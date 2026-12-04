@@ -53,7 +53,8 @@ internal sealed class PulumiStackManifestBuilder
     {
         var stackName = DataPlaneConstants.StackName;
         var image = BuildPulumiImage(config);
-        var backendUrl = config.S3.Enabled
+        var useS3Backend = config.EffectivePulumiStateBackend == PulumiStateBackend.S3;
+        var backendUrl = useS3Backend
             ? $"s3://{config.S3.Bucket}/{PulumiS3StatePrefix}/{config.Environment.Name}?region={config.S3.Region}&endpoint={config.S3.Url}&s3ForcePathStyle=true"
             : $"file:///{PulumiStatePath}";
 
@@ -132,7 +133,7 @@ internal sealed class PulumiStackManifestBuilder
             stack.Set("spec.fluxSource.dir", config.Environment.Name);
         }
 
-        if (config.S3.Enabled && config.S3.AuthenticationMethod == S3AuthenticationMethod.AccessKeySecretKey)
+        if (useS3Backend && config.S3.AuthenticationMethod == S3AuthenticationMethod.AccessKeySecretKey)
         {
             var envRefs = JsonManifestEditor.EnsureObjectPath(stack, "spec.envRefs");
             envRefs["AWS_ACCESS_KEY_ID"] = new JsonObject
@@ -161,7 +162,7 @@ internal sealed class PulumiStackManifestBuilder
         ConfigureFetchContainer(stack, config);
         ConfigureInstallPluginsContainer(stack, config);
         // Prune old DIY state history only for PVC-backed state; S3 should use bucket lifecycle policies.
-        if (!config.S3.Enabled)
+        if (!useS3Backend)
         {
             ConfigureHistoryPruneContainer(stack, config);
         }
@@ -350,6 +351,10 @@ internal sealed class PulumiStackManifestBuilder
         AddValue("s3.bucket", config.S3.Bucket);
         AddValue("s3.region", config.S3.Region);
         AddValue("s3.authenticationMethod", config.S3.AuthenticationMethod);
+        // Added only for the non-legacy combination (S3 enabled + Local state) so hashes of
+        // existing configs stay unchanged and their workspace is not recreated needlessly.
+        if (config.S3.Enabled && config.EffectivePulumiStateBackend == PulumiStateBackend.Local)
+            AddValue("pulumi.stateBackend", PulumiStateBackend.Local);
         AddValue("fluxcd.enabled", config.FluxCD?.Enabled);
 
         foreach (var (key, value) in secretData.OrderBy(item => item.Key, StringComparer.Ordinal))
@@ -563,7 +568,7 @@ internal sealed class PulumiStackManifestBuilder
         ProvisioningCommonTools.EnsureVolumeMount(volumeMounts, "tmp", "/tmp", null, false);
         ProvisioningCommonTools.EnsureVolumeMount(volumeMounts, "npmrc", $"{PulumiHomePath}/.npmrc", ".npmrc", true);
         ProvisioningCommonTools.EnsureVolumeMount(volumeMounts, "pulumi", PulumiHomePath, null, false);
-        if (!config.S3.Enabled)
+        if (config.EffectivePulumiStateBackend == PulumiStateBackend.Local)
             ProvisioningCommonTools.EnsureVolumeMount(volumeMounts, "pulumi-state", PulumiStatePath, null, false);
         ProvisioningCommonTools.EnsureVolumeMount(
             volumeMounts,
@@ -590,7 +595,7 @@ internal sealed class PulumiStackManifestBuilder
         ProvisioningCommonTools.EnsureSecretVolume(volumes, "npmrc", DataPlaneConstants.OperatorConfigSecretName);
         EnsureEmptyDirVolume(volumes, "pulumi");
         EnsureEmptyDirVolume(volumes, "tmp");
-        if (!config.S3.Enabled)
+        if (config.EffectivePulumiStateBackend == PulumiStateBackend.Local)
             EnsurePersistentVolumeClaimVolume(volumes, "pulumi-state", DataPlaneConstants.PulumiStatePvcName);
         ProvisioningCommonTools.EnsureSecretVolume(volumes, "docker-auth", DataPlaneConstants.OperatorConfigSecretName);
         if (!string.IsNullOrWhiteSpace(config.Security.CustomCaBase64))

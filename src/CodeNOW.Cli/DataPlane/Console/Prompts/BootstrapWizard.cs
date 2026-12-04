@@ -445,6 +445,26 @@ internal sealed class BootstrapWizard
                         validator: PromptValidators.ValidateIamRoleArnPrefix);
                     break;
             }
+
+            var stateBackendChoices = PromptFactory.BuildSelectionChoices<PulumiStateBackend>(
+                existingConfig is not null ? opConfig.EffectivePulumiStateBackend : null,
+                PulumiStateBackend.Local,
+                PulumiStateBackend.S3);
+            opConfig.Pulumi.StateBackend = AnsiConsole.Prompt(
+                new SelectionPrompt<PulumiStateBackend>()
+                    .Title("State backend?")
+                    .UseConverter(b => b switch
+                    {
+                        PulumiStateBackend.Local => "Local (PVC)",
+                        PulumiStateBackend.S3 => "S3",
+                        _ => b.ToString()
+                    })
+                    .AddChoices(stateBackendChoices)
+            );
+        }
+        else
+        {
+            opConfig.Pulumi.StateBackend = null;
         }
         AnsiConsole.WriteLine();
     }

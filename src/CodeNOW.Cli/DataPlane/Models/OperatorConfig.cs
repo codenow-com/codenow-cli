@@ -39,6 +39,14 @@ public sealed class OperatorConfig
 
     public SecurityConfig Security { get; set; } = new();
 
+    /// <summary>
+    /// Resolved Pulumi state backend. Local when S3 is disabled; otherwise the configured
+    /// backend, defaulting to S3 for configurations created before the option existed.
+    /// </summary>
+    [JsonIgnore]
+    public PulumiStateBackend EffectivePulumiStateBackend =>
+        !S3.Enabled ? PulumiStateBackend.Local : Pulumi.StateBackend ?? PulumiStateBackend.S3;
+
 }
 
 /// <summary>
@@ -219,6 +227,13 @@ public sealed class PulumiConfig
     /// Pulumi passphrase for secrets encryption.
     /// </summary>
     public string Passphrase { get; set; } = "";
+
+    /// <summary>
+    /// Pulumi state backend. Applies only when S3 is enabled; see
+    /// <see cref="OperatorConfig.EffectivePulumiStateBackend"/>.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PulumiStateBackend? StateBackend { get; set; }
 }
 
 /// <summary>

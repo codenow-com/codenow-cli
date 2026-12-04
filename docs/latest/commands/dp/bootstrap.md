@@ -190,14 +190,24 @@ Security context:
 
 | Field | Description |
 | --- | --- |
-| Enable | Toggle S3-backed storage for the Data Plane. |
+| Enable | Toggle S3 storage for Data Plane components. The settings are passed to the Pulumi program as stack config. |
 | URL | Endpoint URL for the S3-compatible storage service. |
-| Bucket name | S3 bucket used for storing Data Plane state and artifacts. |
+| Bucket name | S3 bucket used by Data Plane components for artifacts. |
 | Region | Region of the bucket (for example, `eu-central-1`). |
 | Authentication method | Choose access keys or IAM role authentication. IAM roles apply in AWS environments to authenticate against AWS resources without static keys. |
 | Access key | S3 access key ID (required for access key auth). |
 | Secret key | S3 secret access key (required for access key auth). |
 | IAM role | IAM role ARN used for S3 access (required for role auth). |
+| State backend | Where Pulumi state is stored: `Local` (state PVC) or `S3` (the configured bucket). Asked only when S3 is enabled; with S3 disabled, `Local` is always used. Stored as `Pulumi.StateBackend`. Existing configurations without this field keep their previous behavior: `S3` when S3 is enabled, `Local` otherwise. |
+
+> Note: You can change the state backend of an existing configuration either
+> through the edit wizard (answer `y` to "Edit existing configuration?") or by
+> setting `Pulumi.StateBackend` in the config file directly. The value is not
+> encrypted, so encrypted configs can be edited directly too. Changing the
+> backend does not migrate existing Pulumi state: the stack starts on an empty
+> backend and may try to recreate resources it already manages. Before
+> switching, move the state yourself, for example with `pulumi stack export`
+> from the old backend and `pulumi stack import` into the new one.
 
 ### HTTP Proxy
 
