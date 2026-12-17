@@ -26,6 +26,10 @@ src/CodeNOW.Cli/
 
 ## Commands
 
+### `cn dp install`
+
+Installs the Controller-managed Data Plane. Its behaviour is specified by the `data-plane-installation` capability of the codenow-data-plane repository; behaviour changes go through an OpenSpec change there, not here. See [Install Feature](#install-feature).
+
 ### `cn dp bootstrap`
 
 Bootstraps the Data Plane: creates namespaces, installs operator, creates Pulumi stack.
@@ -72,6 +76,17 @@ Manifests under `assets/vendor/generated/dataplane/` are embedded as resources a
 | `fluxcd/` | FluxCD Source Controller manifests |
 
 Operator resource names are prefixed with `cn-pulumi-` at runtime (`PulumiOperatorProvisioner.EnsurePrefixed()`).
+
+## Install Feature
+
+### Rules
+
+- `cn dp install` has its own command, configuration model, schema and service; never change `cn dp bootstrap` or reuse its configuration model.
+- The Deployer RBAC profile is a copy of the Controller's packaged profile (codenow-data-plane `deployment/update-controller/src/CodeNow.DataPlane.UpdateController/DeployerRbacProfile.json`), stored with the Data Plane version it was taken from. Replace it only by copying the source file and updating that version; never edit the copy by hand.
+
+### Verification
+
+Unit tests: `dotnet test tests/CodeNOW.Cli.Tests/CodeNOW.Cli.Tests.csproj`.
 
 ## `--show-permissions-only` Feature
 
