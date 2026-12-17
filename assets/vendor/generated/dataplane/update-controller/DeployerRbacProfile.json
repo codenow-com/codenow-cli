@@ -1,0 +1,26 @@
+{
+  "note": "Representative supplied fixture for lifecycle acceptance, not the complete production profile. Source: the three rule fragments of design.md section 'Supplied RBAC profile integration' of OpenSpec change data-plane-install-and-self-update (Tekton Pipelines and Triggers; CustomResourceDefinition management; secret store Secrets). The complete component RBAC is an external prerequisite.",
+  "rules": [
+    {
+      "apiGroups": ["tekton.dev", "triggers.tekton.dev"],
+      "resources": ["*"],
+      "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]
+    },
+    {
+      "apiGroups": ["apiextensions.k8s.io"],
+      "resources": ["customresourcedefinitions"],
+      "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]
+    },
+    {
+      "apiGroups": [""],
+      "resources": ["secrets"],
+      "resourceNames": ["cn-system-secrets", "cn-tenant-secrets"],
+      "verbs": ["get", "update"]
+    },
+    {
+      "apiGroups": [""],
+      "resources": ["secrets"],
+      "verbs": ["create"]
+    }
+  ]
+}

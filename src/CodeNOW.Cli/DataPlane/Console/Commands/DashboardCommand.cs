@@ -5,6 +5,7 @@ using CodeNOW.Cli.DataPlane.Console.Models;
 using CodeNOW.Cli.DataPlane.Console.Renders;
 using CodeNOW.Cli.DataPlane.Console.Runtimes;
 using CodeNOW.Cli.DataPlane.Console.Supports;
+using CodeNOW.Cli.DataPlane.Install;
 using CodeNOW.Cli.DataPlane.Models;
 using CodeNOW.Cli.DataPlane.Services.Operations;
 using ConsoleAppFramework;
@@ -18,14 +19,30 @@ namespace CodeNOW.Cli.DataPlane.Console.Commands;
 [HideBanner]
 public class DashboardCommand(
     IManagementService managementService,
-    KubernetesConnectionGuard connectionGuard)
+    KubernetesConnectionGuard connectionGuard,
+    DashboardModelDetector modelDetector)
 {
-    /// <summary>Displays a management dashboard with the current state of the Data Plane.</summary>
+    /// <summary>
+    /// Displays a management dashboard with the current state of the operator-managed Data Plane.
+    /// Installations made with 'cn dp install' (Update Controller model) are not supported: the command exits
+    /// with a nonzero code and prints kubectl commands instead.
+    /// </summary>
+    /// <param name="namespaceName">Namespace of the installation to check for the Update Controller model. Defaults to cn-data-plane-system.</param>
+    /// <returns>Process exit code.</returns>
     [Command("dashboard")]
-    public async Task Dashboard()
+    public async Task<int> Dashboard([HideDefaultValue] string namespaceName = "")
     {
         if (!await connectionGuard.EnsureConnectedAsync())
-            return;
+            return 1;
+
+        var targetNamespace = string.IsNullOrWhiteSpace(namespaceName)
+            ? InstallConstants.DefaultNamespace
+            : namespaceName;
+        if (await modelDetector.DetectAsync(targetNamespace) == InstallationModel.ControllerManaged)
+        {
+            AnsiConsole.MarkupLine($"[red]{Markup.Escape("Error: " + InstallGuidance.DashboardUnsupported(targetNamespace))}[/]");
+            return 1;
+        }
 
         var currentView = LogView.Workspace;
         var options = new DashboardOptions(
@@ -137,6 +154,7 @@ public class DashboardCommand(
                     await Task.Delay(100);
                 }
             });
+        return 0;
     }
 
     private static async Task UpdateTopAsync(IManagementService managementService, DashboardState state)

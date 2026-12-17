@@ -1,0 +1,3 @@
+Data Plane version: 2.16.0
+Data Plane commit: 8814a7bb
+Source: deployment/update-controller/src/CodeNow.DataPlane.UpdateController/DeployerRbacProfile.json
