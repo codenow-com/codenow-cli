@@ -66,7 +66,7 @@ The schema is published as `schemas/cn-data-plane-install.schema.json`
 | `imagePullSecret` or `containerRegistry` | exactly one | Name of an existing `kubernetes.io/dockerconfigjson` Secret in the namespace (it needs the key `.dockerconfigjson`; it is never changed), or `username`/`password` from which the CLI creates `cn-system-image-pull-secret`. |
 | `containerRegistryHostname` | no | DNS name, IPv4 or bracketed IPv6 address with an optional port 1-65535. Default for a new installation: `codenow-codenow-releases.jfrog.io`. A rerun keeps the stored value when omitted. |
 | `namespaceName` | no | Lowercase DNS label, at most 63 characters. Default `cn-data-plane-system`. An existing namespace is reused. |
-| `httpProxy` | no | `hostname` (no scheme or port), `port` 1-65535, optional comma-separated `noProxyHostnames`. |
+| `httpProxy` | no | `hostname` (no scheme or port), `port` 1-65535, optional comma-separated `noProxyHostnames`. Only an HTTP proxy without authentication is supported; proxy credentials cannot be supplied. |
 
 Invalid input fails with an error before any cluster change. Error messages do
 not contain secret values.
@@ -77,6 +77,20 @@ An ordinary rerun keeps the installation UUID (`cn-dp-identity`) and the
 CronJob image, and writes the Controller configuration from the current input:
 an omitted `httpProxy` removes a stored one, an omitted
 `containerRegistryHostname` keeps the stored one.
+
+When `containerRegistryHostname` differs from the registry host (with optional
+port) of the image in the existing CronJob, the CLI replaces only that host and
+port, keeps the repository and the digest or tag, and patches the image and
+`imagePullSecrets` of the CronJob together. The same digest must be available
+in the new registry. An omitted or equal hostname keeps the image.
+
+The Controller configuration also holds `installationRevision`, a SHA-256 over
+the effective registry, the pull Secret name and its `resourceVersion`, and the
+proxy settings. It changes with a different registry, pull Secret, registry
+credentials or proxy, and when you rotate the credentials in your own pull
+Secret and rerun the command. It stays the same on an identical rerun and when
+only the token or the Control Plane URL changes. No credential and no hash of
+one is stored.
 
 To replace the authorization token, rerun with the new `authorizationToken`
 issued for the same Control Plane record. The CLI updates only the `token` key

@@ -55,13 +55,14 @@ public sealed class InstallResourceBuilder(string namespaceName, string clusterI
         Data = new Dictionary<string, string> { [IdentityKey] = clusterInstanceId }
     };
 
-    public V1ConfigMap ControllerConfig(InstallConfig config, string effectiveRegistryHostname)
+    public V1ConfigMap ControllerConfig(InstallConfig config, string effectiveRegistryHostname, string installationRevision)
     {
         var json = new JsonObject
         {
             ["controlPlaneUrl"] = config.ControlPlaneUrl,
             ["imagePullSecret"] = config.EffectivePullSecretName,
-            ["containerRegistryHostname"] = effectiveRegistryHostname
+            ["containerRegistryHostname"] = effectiveRegistryHostname,
+            ["installationRevision"] = installationRevision
         };
         if (config.HttpProxy is { } proxy)
         {

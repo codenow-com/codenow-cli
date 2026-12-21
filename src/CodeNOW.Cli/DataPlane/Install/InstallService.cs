@@ -36,10 +36,23 @@ public sealed class InstallService(OperatorInstallationDetector operatorDetector
         var builder = new InstallResourceBuilder(ns, uuid);
         var registry = ResolveRegistry(config, state.StoredRegistryHostname);
 
-        await ApplyAsync(client, ConfigMapStep(builder.ControllerConfig(config, registry), state.Config), uuid, config, cancellationToken);
-        await ApplyAsync(client, SecretStep(builder.Authorization(config.AuthorizationToken), state.Authorization), uuid, config, cancellationToken);
+        // The pull Secret comes first: the installation revision needs its resourceVersion after the write.
+        string pullSecretVersion;
         if (config.ContainerRegistry is { } credentials)
+        {
             await ApplyAsync(client, SecretStep(builder.InstallerPullSecret(credentials, registry), state.PullSecret), uuid, config, cancellationToken);
+            var written = await GetAsync<V1Secret>(client, InstallObjectKind.Secret, ns, InstallerPullSecretName, cancellationToken)
+                          ?? throw new InstallException($"Secret '{InstallerPullSecretName}' changed concurrently; rerun the installation.");
+            pullSecretVersion = written.Metadata.ResourceVersion;
+        }
+        else
+        {
+            pullSecretVersion = state.UserPullSecret!.Metadata.ResourceVersion;
+        }
+
+        var revision = InstallationRevision.Compute(registry, config.EffectivePullSecretName, pullSecretVersion, config.HttpProxy);
+        await ApplyAsync(client, ConfigMapStep(builder.ControllerConfig(config, registry, revision), state.Config), uuid, config, cancellationToken);
+        await ApplyAsync(client, SecretStep(builder.Authorization(config.AuthorizationToken), state.Authorization), uuid, config, cancellationToken);
 
         await ApplyAsync(client, new Step(builder.ServiceAccount(), state.ServiceAccount, builder.ServiceAccountLabelsPatch()), uuid, config, cancellationToken);
         await ApplyAsync(client, new Step(builder.Role(), state.Role, builder.Role()), uuid, config, cancellationToken);
@@ -47,9 +60,10 @@ public sealed class InstallService(OperatorInstallationDetector operatorDetector
         await ApplyAsync(client, new Step(builder.RoleBinding(), state.RoleBinding, builder.RoleBindingLabelsPatch()), uuid, config, cancellationToken);
         await ApplyAsync(client, new Step(builder.ClusterRoleBinding(), state.ClusterRoleBinding, builder.ClusterRoleBindingLabelsPatch()), uuid, config, cancellationToken);
 
-        var image = recover || ExistingImage(state.CronJob) is null
+        var existingImage = ExistingImage(state.CronJob);
+        var image = recover || existingImage is null
             ? InstallResourceBuilder.DefaultImage(registry)
-            : ExistingImage(state.CronJob)!;
+            : MoveToRegistry(existingImage, config.ContainerRegistryHostname);
         var cronJob = builder.CronJob(config, image);
         await ApplyAsync(client, new Step(cronJob, state.CronJob, cronJob), uuid, config, cancellationToken);
 
@@ -58,6 +72,18 @@ public sealed class InstallService(OperatorInstallationDetector operatorDetector
 
     private static string ResolveRegistry(InstallConfig config, string? stored)
         => config.ContainerRegistryHostname ?? stored ?? DefaultRegistryHostname;
+
+    /// <summary>
+    /// Replaces only the host and optional port of <paramref name="image"/> when a different registry is supplied;
+    /// the repository and the digest or tag stay.
+    /// </summary>
+    internal static string MoveToRegistry(string image, string? suppliedRegistry)
+    {
+        var slash = image.IndexOf('/');
+        if (suppliedRegistry is null || slash <= 0 || image[..slash] == suppliedRegistry)
+            return image;
+        return suppliedRegistry + image[slash..];
+    }
 
     private static string? ExistingImage(V1CronJob? cronJob)
         => cronJob?.Spec?.JobTemplate?.Spec?.Template?.Spec?.Containers?
@@ -75,6 +101,7 @@ public sealed class InstallService(OperatorInstallationDetector operatorDetector
         public V1ConfigMap? Config;
         public V1Secret? Authorization;
         public V1Secret? PullSecret;
+        public V1Secret? UserPullSecret;
         public V1ServiceAccount? ServiceAccount;
         public V1Role? Role;
         public V1ClusterRole? ClusterRole;
@@ -100,9 +127,10 @@ public sealed class InstallService(OperatorInstallationDetector operatorDetector
         if (config.ContainerRegistry is not null)
             state.PullSecret = await GetAsync<V1Secret>(client, InstallObjectKind.Secret, ns, InstallerPullSecretName, ct);
         else
-            ValidateUserPullSecret(
-                await GetAsync<V1Secret>(client, InstallObjectKind.Secret, ns, config.ImagePullSecret!, ct),
-                config.ImagePullSecret!, ns);
+        {
+            state.UserPullSecret = await GetAsync<V1Secret>(client, InstallObjectKind.Secret, ns, config.ImagePullSecret!, ct);
+            ValidateUserPullSecret(state.UserPullSecret, config.ImagePullSecret!, ns);
+        }
 
         state.ServiceAccount = await GetAsync<V1ServiceAccount>(client, InstallObjectKind.ServiceAccount, ns, ControllerName, ct);
         state.Role = await GetAsync<V1Role>(client, InstallObjectKind.Role, ns, ControllerName, ct);

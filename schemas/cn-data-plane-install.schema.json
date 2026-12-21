@@ -20,6 +20,7 @@
       }
     },
     "httpProxy": {
+      "description": "Outbound HTTP proxy. Only an HTTP proxy without authentication is supported; proxy credentials cannot be supplied.",
       "type": "object",
       "additionalProperties": false,
       "required": ["hostname", "port"],

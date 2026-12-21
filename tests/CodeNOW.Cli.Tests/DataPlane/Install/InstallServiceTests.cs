@@ -147,7 +147,8 @@ public class InstallServiceTests
         }));
 
         var json = StoredConfigJson();
-        Assert.Equal(["controlPlaneUrl", "imagePullSecret", "containerRegistryHostname"], json.Select(p => p.Key));
+        Assert.Equal(["controlPlaneUrl", "imagePullSecret", "containerRegistryHostname", "installationRevision"], json.Select(p => p.Key));
+        Assert.Matches("^sha256:[0-9a-f]{64}$", json["installationRevision"]!.GetValue<string>());
         Assert.Equal("https://cloud.codenow.com/prefix", json["controlPlaneUrl"]!.GetValue<string>());
         Assert.Equal("cn-system-image-pull-secret", json["imagePullSecret"]!.GetValue<string>());
         Assert.Equal("registry.example", json["containerRegistryHostname"]!.GetValue<string>());
@@ -490,15 +491,14 @@ public class InstallServiceTests
     }
 
     [Fact]
-    public async Task Rerun_persists_an_explicit_registry_hostname_but_keeps_the_cronjob_image()
+    public async Task Rerun_persists_an_explicit_registry_hostname_and_moves_the_cronjob_image_to_it()
     {
         await Install(Config(o => o["containerRegistryHostname"] = "registry.example"));
-        var image = ControllerContainer(CronJob()).Image;
 
         await Install(Config(o => o["containerRegistryHostname"] = "other.example:5000"));
 
         Assert.Equal("other.example:5000", StoredConfigJson()["containerRegistryHostname"]!.GetValue<string>());
-        Assert.Equal(image, ControllerContainer(CronJob()).Image);
+        Assert.Equal("other.example:5000/codenow/data-plane-update-controller:latest", ControllerContainer(CronJob()).Image);
         var auths = JsonNode.Parse(Decode(fake.Stored<V1Secret>(Ns, "cn-system-image-pull-secret")!.Data[".dockerconfigjson"]))!["auths"]!.AsObject();
         Assert.True(auths.ContainsKey("other.example:5000"));
     }
@@ -603,6 +603,345 @@ public class InstallServiceTests
         await Install(Config(), recover: true);
 
         Assert.Equal("registry.example/codenow/data-plane-update-controller:latest", ControllerContainer(CronJob()).Image);
+    }
+
+    // ---- installation revision ---------------------------------------------------------------
+    // Expected values are literals computed independently of the production code (Python hashlib over
+    // the length-prefixed inputs). On a fresh fake cluster the namespace, the identity and the
+    // Installer-created pull Secret get resourceVersion 1, 2 and 3; a single seeded user Secret gets 1.
+
+    private static string RevisionOf(FakeInstallKubernetesClient cluster)
+        => JsonNode.Parse(cluster.Stored<V1ConfigMap>(Ns, "cn-dp-update-controller-config")!.Data["config.json"])!["installationRevision"]!
+            .GetValue<string>();
+
+    private string Revision() => RevisionOf(fake);
+
+    private static async Task<string> FreshRevision(Action<JsonObject>? tweak = null, Action<FakeInstallKubernetesClient>? seed = null)
+    {
+        var cluster = new FakeInstallKubernetesClient();
+        seed?.Invoke(cluster);
+        await new InstallService(new OperatorInstallationDetector()).InstallAsync(cluster, Config(tweak), recover: false);
+        return RevisionOf(cluster);
+    }
+
+    private static void SeedSecret(FakeInstallKubernetesClient cluster, string name, byte data = 1)
+        => cluster.Seed(new V1Secret
+        {
+            ApiVersion = "v1", Kind = "Secret",
+            Metadata = new V1ObjectMeta { Name = name, NamespaceProperty = Ns },
+            Type = "kubernetes.io/dockerconfigjson",
+            Data = new Dictionary<string, byte[]> { [".dockerconfigjson"] = [data] }
+        });
+
+    private static Action<JsonObject> UserSecret(string name, Action<JsonObject>? more = null) => o =>
+    {
+        o.Remove("containerRegistry");
+        o["imagePullSecret"] = name;
+        more?.Invoke(o);
+    };
+
+    [Fact]
+    public async Task Revision_of_an_Installer_created_pull_secret_matches_the_specified_hash()
+    {
+        var revision = await FreshRevision(o => o["containerRegistryHostname"] = "registry.example");
+
+        Assert.Equal("sha256:455f778689ae79de1c346614d685d2e33eb5d80924fda138a343b1967751122a", revision);
+    }
+
+    [Fact]
+    public async Task Revision_of_a_customer_pull_secret_matches_the_specified_hash()
+    {
+        var revision = await FreshRevision(
+            UserSecret("mine", o => o["containerRegistryHostname"] = "registry.example"),
+            c => SeedSecret(c, "mine"));
+
+        Assert.Equal("sha256:8570c6b272c6428be3ac50c4af1e66e3e38adf73bbd8beaef3ef473b7cc1e499", revision);
+    }
+
+    [Fact]
+    public async Task Revision_covers_the_proxy_hostname_port_and_bypass_list_as_decimal_and_plain_text()
+    {
+        var revision = await FreshRevision(o =>
+        {
+            o["containerRegistryHostname"] = "registry.example";
+            o["httpProxy"] = new JsonObject { ["hostname"] = "proxy.corp", ["port"] = 3128, ["noProxyHostnames"] = "a,b" };
+        });
+
+        Assert.Equal("sha256:62a2f3840bd854771c336e34935e0b0d093fb535578ac9b5d508345167b9f7a6", revision);
+    }
+
+    [Fact]
+    public async Task Revision_of_a_registry_with_a_port_matches_the_specified_hash()
+    {
+        var revision = await FreshRevision(o => o["containerRegistryHostname"] = "registry.example:5000");
+
+        Assert.Equal("sha256:070044a1ffdfb8bffe36f3536f144e73fbd4ee082c830a403cb34fc29f2e62d7", revision);
+    }
+
+    [Fact]
+    public async Task Revision_uses_the_effective_default_registry_when_the_hostname_is_omitted()
+    {
+        Assert.Equal("sha256:55c8a4a15ea42891983ac40eb44d10a7d783a736c0f6366163ee5f2a56e546a9", await FreshRevision());
+    }
+
+    [Fact]
+    public async Task Revision_changes_with_a_different_registry()
+    {
+        var one = await FreshRevision(o => o["containerRegistryHostname"] = "registry.example");
+        var two = await FreshRevision(o => o["containerRegistryHostname"] = "other.example");
+
+        Assert.NotEqual(one, two);
+    }
+
+    [Fact]
+    public async Task Revision_changes_with_a_different_pull_secret_name()
+    {
+        var one = await FreshRevision(UserSecret("mine"), c => SeedSecret(c, "mine"));
+        var two = await FreshRevision(UserSecret("other"), c => SeedSecret(c, "other"));
+
+        Assert.NotEqual(one, two);
+    }
+
+    [Fact]
+    public async Task Revision_changes_with_different_registry_credentials()
+    {
+        await Install(Config());
+        var before = Revision();
+
+        await Install(Config(o => o["containerRegistry"] = new JsonObject { ["username"] = "user", ["password"] = "rotated" }));
+
+        Assert.NotEqual(before, Revision());
+    }
+
+    [Fact]
+    public async Task Revision_changes_when_the_customer_rotates_the_credentials_in_their_own_secret()
+    {
+        SeedSecret(fake, "mine", data: 1);
+        await Install(Config(UserSecret("mine")));
+        var before = Revision();
+
+        SeedSecret(fake, "mine", data: 2);
+        await Install(Config(UserSecret("mine")));
+
+        Assert.NotEqual(before, Revision());
+    }
+
+    [Fact]
+    public async Task Revision_stays_when_the_customer_secret_is_untouched()
+    {
+        SeedSecret(fake, "mine");
+        await Install(Config(UserSecret("mine")));
+        var before = Revision();
+
+        SeedSecret(fake, "mine");
+        await Install(Config(UserSecret("mine")));
+
+        Assert.Equal(before, Revision());
+    }
+
+    [Theory]
+    [InlineData("hostname")]
+    [InlineData("port")]
+    [InlineData("noProxyHostnames")]
+    [InlineData("removed")]
+    public async Task Revision_changes_with_a_different_proxy(string change)
+    {
+        JsonObject Proxy() => new() { ["hostname"] = "proxy.corp", ["port"] = 3128, ["noProxyHostnames"] = "a,b" };
+        await Install(Config(o => o["httpProxy"] = Proxy()));
+        var before = Revision();
+
+        await Install(Config(o =>
+        {
+            var proxy = Proxy();
+            switch (change)
+            {
+                case "hostname": proxy["hostname"] = "proxy2.corp"; break;
+                case "port": proxy["port"] = 3129; break;
+                case "noProxyHostnames": proxy["noProxyHostnames"] = "a"; break;
+            }
+
+            if (change != "removed")
+                o["httpProxy"] = proxy;
+        }));
+
+        Assert.NotEqual(before, Revision());
+    }
+
+    [Fact]
+    public async Task Revision_stays_on_an_identical_rerun()
+    {
+        await Install();
+        var before = Revision();
+
+        await Install();
+
+        Assert.Equal(before, Revision());
+    }
+
+    [Fact]
+    public async Task Revision_stays_when_only_the_token_or_the_control_plane_url_changes()
+    {
+        await Install();
+        var before = Revision();
+
+        await Install(Config(o => o["authorizationToken"] = "another-token"));
+        Assert.Equal(before, Revision());
+
+        await Install(Config(o => o["controlPlaneUrl"] = "https://other.example"));
+        Assert.Equal(before, Revision());
+    }
+
+    [Fact]
+    public async Task Revision_stays_when_a_stored_timeout_override_differs()
+    {
+        await Install();
+        var before = Revision();
+        var stored = fake.Stored<V1ConfigMap>(Ns, "cn-dp-update-controller-config")!;
+        stored.Data["config.json"] =
+            """{"controlPlaneUrl":"https://cloud.codenow.com","imagePullSecret":"cn-system-image-pull-secret","containerRegistryHostname":"codenow-codenow-releases.jfrog.io","deploymentExecutionTimeoutSeconds":7200,"installationRevision":"sha256:old"}""";
+        fake.Seed(stored);
+
+        await Install();
+
+        Assert.Equal(before, Revision());
+    }
+
+    [Fact]
+    public async Task Revision_stores_neither_a_credential_nor_its_hash()
+    {
+        await Install(Config(o => o["containerRegistry"] = new JsonObject { ["username"] = "uniq-user", ["password"] = "uniq-pass" }));
+
+        var raw = fake.Stored<V1ConfigMap>(Ns, "cn-dp-update-controller-config")!.Data["config.json"];
+        Assert.DoesNotContain("uniq-user", raw);
+        Assert.DoesNotContain("uniq-pass", raw);
+        var auth = Convert.ToBase64String(Encoding.UTF8.GetBytes("uniq-user:uniq-pass"));
+        Assert.DoesNotContain(auth, raw);
+    }
+
+    [Fact]
+    public async Task The_pull_secret_is_written_before_the_configuration_that_carries_its_revision()
+    {
+        await Install();
+
+        var mutations = fake.Mutations.ToList();
+        Assert.True(
+            mutations.FindIndex(c => c.Name == "cn-system-image-pull-secret") <
+            mutations.FindIndex(c => c.Name == "cn-dp-update-controller-config"));
+    }
+
+    [Fact]
+    public async Task The_fake_cluster_keeps_the_resource_version_of_a_write_that_changes_nothing()
+    {
+        await Install();
+        var before = fake.ResourceVersion<V1Secret>(Ns, "cn-system-image-pull-secret");
+
+        await Install();
+        Assert.Equal(before, fake.ResourceVersion<V1Secret>(Ns, "cn-system-image-pull-secret"));
+
+        await Install(Config(o => o["containerRegistry"] = new JsonObject { ["username"] = "user", ["password"] = "changed" }));
+        Assert.NotEqual(before, fake.ResourceVersion<V1Secret>(Ns, "cn-system-image-pull-secret"));
+    }
+
+    // ---- CronJob image on a registry switch --------------------------------------------------
+
+    private const string OldDigestImage = "old.example/codenow/data-plane-update-controller@sha256:abc";
+
+    private async Task InstallWithPinnedImage(string image)
+    {
+        await Install(Config(o => o["containerRegistryHostname"] = "old.example"));
+        PinCronJobImage(image);
+    }
+
+    [Fact]
+    public async Task A_different_registry_moves_the_pinned_digest_image_and_the_pull_secret_in_one_cronjob_patch()
+    {
+        await InstallWithPinnedImage(OldDigestImage);
+        SeedSecret(fake, "mine");
+        var before = fake.Calls.Count;
+
+        await Install(Config(UserSecret("mine", o => o["containerRegistryHostname"] = "registry.example:5000")));
+
+        var pod = CronJob().Spec.JobTemplate.Spec.Template.Spec;
+        Assert.Equal("registry.example:5000/codenow/data-plane-update-controller@sha256:abc", pod.Containers.Single().Image);
+        Assert.Equal(["mine"], pod.ImagePullSecrets.Select(s => s.Name));
+        Assert.Single(fake.Calls.Skip(before), c => c.Kind == InstallObjectKind.CronJob && c.Operation == "patch");
+    }
+
+    [Fact]
+    public async Task An_omitted_hostname_preserves_the_pinned_image()
+    {
+        await InstallWithPinnedImage(OldDigestImage);
+
+        await Install(Config());
+
+        Assert.Equal(OldDigestImage, ControllerContainer(CronJob()).Image);
+    }
+
+    [Fact]
+    public async Task A_hostname_equal_to_the_image_registry_preserves_the_pinned_image()
+    {
+        await InstallWithPinnedImage(OldDigestImage);
+
+        await Install(Config(o => o["containerRegistryHostname"] = "old.example"));
+
+        Assert.Equal(OldDigestImage, ControllerContainer(CronJob()).Image);
+    }
+
+    [Fact]
+    public async Task The_hostname_is_compared_with_the_cronjob_image_not_with_the_stored_configuration()
+    {
+        // The stored configuration says registry.example, the CronJob image still points to old.example.
+        await InstallWithPinnedImage(OldDigestImage);
+        var stored = fake.Stored<V1ConfigMap>(Ns, "cn-dp-update-controller-config")!;
+        stored.Data["config.json"] =
+            """{"controlPlaneUrl":"https://cloud.codenow.com","imagePullSecret":"cn-system-image-pull-secret","containerRegistryHostname":"registry.example","installationRevision":"sha256:x"}""";
+        fake.Seed(stored);
+
+        await Install(Config(o => o["containerRegistryHostname"] = "registry.example"));
+
+        Assert.Equal("registry.example/codenow/data-plane-update-controller@sha256:abc", ControllerContainer(CronJob()).Image);
+    }
+
+    [Fact]
+    public async Task A_registry_with_a_port_replaces_only_host_and_port_and_keeps_a_tag()
+    {
+        await InstallWithPinnedImage("old.example:8443/codenow/data-plane-update-controller:broken");
+
+        await Install(Config(o => o["containerRegistryHostname"] = "registry.example:5000"));
+
+        Assert.Equal("registry.example:5000/codenow/data-plane-update-controller:broken", ControllerContainer(CronJob()).Image);
+    }
+
+    [Fact]
+    public async Task The_same_host_with_a_different_port_is_a_different_registry()
+    {
+        await InstallWithPinnedImage("registry.example/codenow/data-plane-update-controller@sha256:abc");
+
+        await Install(Config(o => o["containerRegistryHostname"] = "registry.example:5000"));
+
+        Assert.Equal("registry.example:5000/codenow/data-plane-update-controller@sha256:abc", ControllerContainer(CronJob()).Image);
+    }
+
+    [Fact]
+    public async Task A_hostname_equal_to_the_image_registry_with_a_port_preserves_the_image()
+    {
+        await InstallWithPinnedImage("registry.example:5000/codenow/data-plane-update-controller@sha256:abc");
+
+        await Install(Config(o => o["containerRegistryHostname"] = "registry.example:5000"));
+
+        Assert.Equal("registry.example:5000/codenow/data-plane-update-controller@sha256:abc", ControllerContainer(CronJob()).Image);
+    }
+
+    [Fact]
+    public async Task Recover_with_a_different_registry_sets_latest_of_the_effective_registry()
+    {
+        await InstallWithPinnedImage(OldDigestImage);
+
+        await Install(Config(o => o["containerRegistryHostname"] = "registry.example:5000"), recover: true);
+
+        var container = ControllerContainer(CronJob());
+        Assert.Equal("registry.example:5000/codenow/data-plane-update-controller:latest", container.Image);
+        Assert.Equal("Always", container.ImagePullPolicy);
     }
 
     // ---- conflicts ---------------------------------------------------------------------------

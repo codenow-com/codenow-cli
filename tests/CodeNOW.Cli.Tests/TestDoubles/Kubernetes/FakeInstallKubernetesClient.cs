@@ -23,7 +23,38 @@ public sealed class FakeInstallKubernetesClient : IInstallKubernetesClient
 
     /// <summary>Stores an object as already present in the cluster.</summary>
     public void Seed(IKubernetesObject<V1ObjectMeta> obj)
-        => store[Key(Kind(obj), obj.Metadata.NamespaceProperty, obj.Metadata.Name)] = KubernetesJson.Serialize(obj);
+        => Write(Key(Kind(obj), obj.Metadata.NamespaceProperty, obj.Metadata.Name), JsonNode.Parse(KubernetesJson.Serialize(obj))!);
+
+    private int resourceVersionCounter;
+
+    /// <summary>
+    /// Stores the document like the API server: a write that changes nothing keeps the stored
+    /// <c>metadata.resourceVersion</c>; any other write assigns a new one.
+    /// </summary>
+    private void Write((InstallObjectKind, string, string) key, JsonNode incoming)
+    {
+        var node = incoming.AsObject();
+        var metadata = node["metadata"]?.AsObject() ?? new JsonObject();
+        node["metadata"] = metadata;
+        metadata.Remove("resourceVersion");
+
+        string? version = null;
+        if (store.TryGetValue(key, out var existingJson))
+        {
+            var existing = JsonNode.Parse(existingJson)!.AsObject();
+            version = existing["metadata"]?["resourceVersion"]?.GetValue<string>();
+            existing["metadata"]?.AsObject().Remove("resourceVersion");
+            if (!JsonNode.DeepEquals(existing, node))
+                version = null;
+        }
+
+        metadata["resourceVersion"] = version ?? (++resourceVersionCounter).ToString();
+        store[key] = node.ToJsonString();
+    }
+
+    /// <summary>The stored <c>metadata.resourceVersion</c> of an object.</summary>
+    public string? ResourceVersion<T>(string? ns, string name) where T : class, IKubernetesObject<V1ObjectMeta>, new()
+        => Stored<T>(ns, name)?.Metadata.ResourceVersion;
 
     /// <summary>Removes an object from the cluster.</summary>
     public void Remove(InstallObjectKind kind, string? ns, string name) => store.Remove(Key(kind, ns, name));
@@ -78,7 +109,7 @@ public sealed class FakeInstallKubernetesClient : IInstallKubernetesClient
         if (store.ContainsKey(key))
             throw new InstallObjectAlreadyExistsException(kind, obj.Metadata.Name);
 
-        store[key] = KubernetesJson.Serialize(obj);
+        Write(key, JsonNode.Parse(KubernetesJson.Serialize(obj))!);
         return Task.CompletedTask;
     }
 
@@ -92,7 +123,7 @@ public sealed class FakeInstallKubernetesClient : IInstallKubernetesClient
             throw new InvalidOperationException($"Patch of missing {kind} '{patchBody.Metadata.Name}'.");
 
         var merged = Merge(JsonNode.Parse(existing), JsonNode.Parse(KubernetesJson.Serialize(patchBody))!);
-        store[key] = merged!.ToJsonString();
+        Write(key, merged!);
         return Task.CompletedTask;
     }
 
