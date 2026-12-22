@@ -83,6 +83,7 @@ Operator resource names are prefixed with `cn-pulumi-` at runtime (`PulumiOperat
 
 - `cn dp install` has its own command, configuration model, schema and service; never change `cn dp bootstrap` or reuse its configuration model.
 - The Deployer RBAC profile is a copy of the Controller's packaged profile (codenow-data-plane `deployment/update-controller/src/CodeNow.DataPlane.UpdateController/DeployerRbacProfile.json`), stored with the Data Plane version it was taken from. Replace it only by copying the source file and updating that version; never edit the copy by hand.
+- Apply the pull Secret before computing `installationRevision`, and take its `resourceVersion` from the API's answer to that apply (or from the read Secret when the user supplies one): a value read before the apply does not identify the Secret the Jobs use, and the next install starts a deployment that nothing changed.
 
 ### Verification
 
