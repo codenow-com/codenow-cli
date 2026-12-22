@@ -1,4 +1,5 @@
 ﻿using CodeNOW.Cli.DataPlane.Console.Commands;
+using CodeNOW.Cli.DataPlane.Install;
 using CodeNOW.Cli.DataPlane.Services.Operations;
 using CodeNOW.Cli.DataPlane.Services.Provisioning;
 using CodeNOW.Cli.Adapters.Kubernetes;
@@ -89,6 +90,10 @@ public static class Program
             services.AddSingleton<IPulumiStackProvisioner, PulumiStackProvisioner>();
             services.AddSingleton<IBootstrapService, BootstrapService>();
             services.AddSingleton<IManagementService, ManagementService>();
+            services.AddSingleton<IInstallKubernetesClientFactory, InstallKubernetesClientFactory>();
+            services.AddSingleton<OperatorInstallationDetector>();
+            services.AddSingleton<InstallService>();
+            services.AddSingleton<DashboardModelDetector>();
             services.AddSingleton<OperatorConfigService>();
             services.AddSingleton<DataPlane.Console.Supports.KubernetesConnectionGuard>();
             services.AddLogging(logging =>
@@ -106,6 +111,7 @@ public static class Program
         });
 
         app.Add<BootstrapCommand>("dp");
+        app.Add<InstallCommand>("dp");
         app.Add<DashboardCommand>("dp");
         app.Add<ConfigCommand>("dp");
         app.Run(args);

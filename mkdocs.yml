@@ -46,3 +46,4 @@ nav:
   - Quickstart: quickstart.md
   - Commands:
       - Overview: commands/index.md
+      - Data Plane Install: commands/dp/install.md
