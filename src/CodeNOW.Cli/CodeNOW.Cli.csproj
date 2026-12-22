@@ -43,7 +43,7 @@
     <!-- Lunet 1.2.0 requires the AnsiSupport API removed in newer Spectre.Console releases. -->
     <PackageReference Include="Spectre.Console" Version="0.54.0" />
     <PackageReference Include="TextCopy" Version="6.2.1" />
-    <PackageReference Include="YamlDotNet" Version="18.1.0" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 
   <ItemGroup>
